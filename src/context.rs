@@ -22,9 +22,21 @@ pub struct HostApi {
     pub token: String,
 }
 
+/// The node's own `/mcp` and the plugin-tools key POM provisions for this
+/// plugin (`host.configure.mcp`): Hermes's agents reach POM's and the other
+/// plugins' tools through it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Mcp {
+    /// `http://127.0.0.1:<port>/mcp`.
+    pub url: String,
+    /// Never logged, never sent to a browser.
+    pub api_key: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Context {
     pub gateway: Option<Gateway>,
+    pub mcp: Option<Mcp>,
     pub workspace_root: Option<PathBuf>,
     pub host_api: Option<HostApi>,
     /// `{"features": {<key>: bool}, "storage_directory": <abs path>|null}`.
@@ -41,6 +53,7 @@ impl std::fmt::Debug for Context {
             )
             .field("workspace_root", &self.workspace_root)
             .field("host_api", &self.host_api.as_ref().map(|h| &h.base_url))
+            .field("mcp", &self.mcp.as_ref().map(|m| &m.url))
             .field("preferences", &self.preferences)
             .finish()
     }
@@ -82,6 +95,17 @@ impl Context {
             }),
             _ => None,
         };
+        // The same for POM's MCP endpoint: only on loopback.
+        let mcp = match (
+            request["mcp"]["url"].as_str(),
+            request["mcp"]["api_key"].as_str(),
+        ) {
+            (Some(url), Some(key)) if is_loopback(url) && !key.is_empty() => Some(Mcp {
+                url: url.trim_end_matches('/').to_owned(),
+                api_key: key.to_owned(),
+            }),
+            _ => None,
+        };
         let preferences = request
             .get("preferences")
             .filter(|value| value.is_object())
@@ -89,6 +113,7 @@ impl Context {
             .unwrap_or_else(|| json!({"features": {}, "storage_directory": null}));
         Ok(Self {
             gateway,
+            mcp,
             workspace_root,
             host_api,
             preferences,
@@ -107,6 +132,22 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_poms_mcp_only_on_loopback_and_never_prints_its_key() {
+        let context = Context::from_configure(&json!({
+            "mcp": {"url": "http://127.0.0.1:8080/mcp/", "api_key": "sk-plugin-tools-secret"}
+        }))
+        .unwrap();
+        let mcp = context.mcp.clone().unwrap();
+        assert_eq!(mcp.url, "http://127.0.0.1:8080/mcp");
+        assert!(!format!("{context:?}").contains("sk-plugin-tools-secret"));
+        let remote = Context::from_configure(&json!({
+            "mcp": {"url": "https://node.example/mcp", "api_key": "k"}
+        }))
+        .unwrap();
+        assert!(remote.mcp.is_none());
+    }
 
     #[test]
     fn reads_every_part_of_host_configure() {

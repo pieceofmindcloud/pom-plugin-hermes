@@ -3,8 +3,10 @@ import http.client
 import http.server
 import importlib.util
 from pathlib import Path
+import os
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -26,18 +28,96 @@ class FakeHermes(http.server.BaseHTTPRequestHandler):
         else:
             chunks.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         data = b"".join(chunks)
+        if self.path == "/webapp/window-session":
+            data = b'{"token": "real-credential"}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
-        content = (self.headers.get("Host", "") + "|" + self.headers.get("X-Forwarded-Prefix", "") + "|" + self.headers.get("Authorization", "")).encode()
-        self.send_response(200)
+        if self.path == "/":
+            content = b"<!doctype html><html><head><script>boot()</script></head><body></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'sha256-boot'; frame-ancestors 'none'")
+            self.send_header("X-Seen-Accept-Encoding", self.headers.get("Accept-Encoding", ""))
+        else:
+            content = "|".join(self.headers.get(name, "") for name in
+                               ("Host", "X-Forwarded-Prefix", "X-Hermes-Session-Token", "Authorization")).encode()
+            self.send_response(200)
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
     def log_message(self, *_args): pass
+
+def json_loads(data):
+    import json
+    return json.loads(data)
+
+
+class CredentialTests(unittest.TestCase):
+    def test_each_launch_writes_a_fresh_user_only_token_the_gateway_accepts(self):
+        with tempfile.TemporaryDirectory() as home:
+            first = runtime.write_browser_token(home)
+            second = runtime.write_browser_token(home)
+            path = Path(home) / "webapp" / "session-token"
+            self.assertNotEqual(first, second)
+            self.assertEqual(path.read_text(), second + "\n")
+            # gateway/webapp_listener._TOKEN_FORMAT; anything else is replaced by a token we do not know.
+            self.assertRegex(second, r"^[A-Za-z0-9_-]{43}$")
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(os.listdir(path.parent), ["session-token"])
+
+    def test_the_api_server_is_private_to_this_launch_unless_hermes_configures_it(self):
+        with tempfile.TemporaryDirectory() as home:
+            env, port, key = runtime.api_server(home)
+            self.assertEqual(env, {"API_SERVER_KEY": key, "API_SERVER_PORT": str(port), "API_SERVER_HOST": "127.0.0.1"})
+            self.assertGreaterEqual(len(key), 32)
+            self.assertNotEqual(runtime.api_server(home)[2], key)
+            # Hermes loads its .env over the process environment: its values are the ones in force.
+            Path(home, ".env").write_text("# mine\nexport API_SERVER_KEY='my-own-key-0123456789'\n"
+                                          "API_SERVER_PORT=8650 # fixed\nOTHER=1\n")
+            env, port, key = runtime.api_server(home)
+            self.assertEqual((port, key), (8650, "my-own-key-0123456789"))
+            self.assertEqual(env["API_SERVER_HOST"], "127.0.0.1")
+            Path(home, ".env").write_text("API_SERVER_PORT=nope\n")
+            self.assertNotEqual(runtime.api_server(home)[1], 0)
+
+    def test_pages_without_a_head_are_left_alone(self):
+        page = b"<!doctype html><p>Opening Hermes</p><script nonce=n>x()</script>"
+        self.assertEqual(runtime.seed_page(page, "script-src 'nonce-n'"), (page, "script-src 'nonce-n'"))
+
+
+class Starting(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.seen.append(self.headers.get("X-Hermes-Session-Token"))
+        self.send_response(503 if len(self.server.seen) < 3 else 200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *_args): pass
+
+
+class ReadyTests(unittest.TestCase):
+    def test_ready_waits_for_the_webapp_page_not_the_port(self):
+        # The gateway's port opens before the Webapp is mounted; until then it answers 503.
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Starting)
+        upstream.seen = []
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        child = type("Child", (), {"poll": lambda self: None})()
+        try:
+            runtime.wait_ready(child, upstream.server_port, "credential", seconds=10)
+            self.assertEqual(upstream.seen, ["credential"] * 3)
+        finally:
+            upstream.shutdown(); upstream.server_close()
+
+    def test_a_gateway_that_exits_fails_the_launch(self):
+        child = type("Child", (), {"poll": lambda self: 1})()
+        with self.assertRaisesRegex(RuntimeError, "gateway.log"):
+            runtime.wait_ready(child, 9, "credential", seconds=5)
+
 
 class BridgeTests(unittest.TestCase):
     def test_proxy_requires_token_and_reauthenticates_upstream(self):
@@ -46,19 +126,21 @@ class BridgeTests(unittest.TestCase):
         bridge.secret = "p" * 32
         bridge.hermes_token = "hermes-only"
         bridge.target = upstream.server_port
+        self.bridge = bridge
         threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (upstream, bridge)]
         for thread in threads: thread.start()
         try:
             for token, expected in ((None, 401), ("bad", 401), (bridge.secret, 200)):
                 client = http.client.HTTPConnection("127.0.0.1", bridge.server_port)
-                headers = {"Authorization": "Bearer browser-private", "X-Forwarded-Prefix": "/evil"}
+                headers = {"Authorization": "Bearer browser-private", "X-Forwarded-Prefix": "/evil",
+                           "X-Hermes-Session-Token": runtime.PLACEHOLDER}
                 if token: headers["x-pom-plugin-token"] = token
                 client.request("GET", "/api/status", headers=headers)
                 reply = client.getresponse()
                 body = reply.read().decode()
                 self.assertEqual(reply.status, expected)
                 if expected == 200:
-                    self.assertIn("/api/ui/plugins/hermes/proxy|Bearer hermes-only", body)
+                    self.assertTrue(body.endswith("|/api/ui/plugins/hermes/proxy|hermes-only|"), body)
                     self.assertNotIn("browser-private", body)
                 client.close()
             client = http.client.HTTPConnection("127.0.0.1", bridge.server_port)
@@ -67,6 +149,29 @@ class BridgeTests(unittest.TestCase):
             reply = client.getresponse()
             self.assertEqual(reply.status, 200)
             self.assertEqual(reply.read(), b"a" * 32768 + b"b" * 32768)
+            client.close()
+            # The page is signed in with the placeholder, framed by POM, and never sees the credential.
+            client = http.client.HTTPConnection("127.0.0.1", bridge.server_port)
+            client.request("GET", "/", headers={"x-pom-plugin-token": bridge.secret, "Accept": "text/html",
+                                                "Accept-Encoding": "gzip"})
+            reply = client.getresponse()
+            page = reply.read().decode()
+            self.assertEqual(reply.status, 200)
+            self.assertNotIn("gzip", reply.getheader("X-Seen-Accept-Encoding"))
+            self.assertIn(runtime.SEED, page)
+            self.assertLess(page.index("boot()"), page.index(runtime.SEED))
+            csp = reply.getheader("Content-Security-Policy")
+            self.assertIn("frame-ancestors 'self'", csp)
+            self.assertNotIn("'none'; frame", csp.replace("default-src 'none'; ", ""))
+            self.assertIn("'sha256-boot'", csp)
+            digest = runtime.base64.b64encode(runtime.hashlib.sha256(runtime.SEED.encode()).digest()).decode()
+            self.assertIn(f"'sha256-{digest}'", csp)
+            self.assertNotIn("hermes-only", page)
+            client.close()
+            client = http.client.HTTPConnection("127.0.0.1", bridge.server_port)
+            client.request("POST", "/webapp/window-session", body=b"", headers={"x-pom-plugin-token": bridge.secret})
+            reply = client.getresponse()
+            self.assertEqual(json_loads(reply.read()), {"token": runtime.PLACEHOLDER})
             client.close()
         finally:
             for server in (bridge, upstream): server.shutdown(); server.server_close()
@@ -100,9 +205,10 @@ class BridgeTests(unittest.TestCase):
                 reply = client.recv(4096)
             self.assertTrue(reply.startswith(b"HTTP/1.1 101"), reply)
             names = [line.split(":", 1)[0].lower() for line in seen["head"].split("\r\n")[1:] if line]
-            for name in ("host", "upgrade", "connection", "origin", "authorization"):
+            for name in ("host", "upgrade", "connection", "origin", "x-hermes-session-token"):
                 self.assertEqual(names.count(name), 1, seen["head"])
             self.assertIn(f"Origin: http://127.0.0.1:{bridge.target}\r\n", seen["head"])
+            self.assertNotIn("authorization", names)
         finally:
             bridge.shutdown(); bridge.server_close(); upstream.close()
 
@@ -154,14 +260,14 @@ spec = importlib.util.spec_from_file_location("runtime", sys.argv[1])
 runtime = importlib.util.module_from_spec(spec); spec.loader.exec_module(runtime)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
-runtime.watch_dashboard(child, interval=0.1)
+runtime.watch_hermes(child, interval=0.1)
 sys.stdin.buffer.read(1)
 """
 
 class WatchTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "SIGTERM to self is POSIX")
-    def test_the_bridge_exits_when_its_dashboard_exits(self):
-        # The supervisor only notices a dead bridge: a dashboard that died
+    def test_the_bridge_exits_when_its_gateway_exits(self):
+        # The supervisor only notices a dead bridge: a gateway that died
         # under a live bridge left POM showing a blank Hermes screen.
         import subprocess
         bridge = subprocess.Popen([sys.executable, "-c", WATCH_DRIVER, str(Path(runtime.__file__))],

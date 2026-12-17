@@ -1,8 +1,11 @@
-//! Hermes Agent dashboard integration. POM loads this cdylib in an isolated host.
+//! Hermes Agent Webapp integration. POM loads this cdylib in an isolated host.
 mod abi;
 mod context;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod installer;
 mod supervisor;
+mod tools;
 
 use context::Context;
 use serde_json::{json, Value};
@@ -60,6 +63,8 @@ impl Plugin {
                 Ok(json!({"content_type":content_type,"base64":encode_base64(bytes)}))
             }
             "rpc.status" => Ok(self.supervisor.status().public()),
+            // The MCP tools of `release/manifest.json`, each one Hermes API request.
+            "rpc.tools.call" => Ok(tools::call(&self.supervisor, request)),
             "rpc.install" => {
                 // Plugins are local to their node; every node profile may
                 // configure the application it installed on its own machine.

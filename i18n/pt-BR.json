@@ -8,7 +8,8 @@
   "step.uv": "Preparando o instalador",
   "step.python": "Baixando o runtime Python",
   "step.packages": "Instalando pacotes Python",
-  "step.dashboard": "Montando o painel",
+  "step.dashboard": "Montando o app web",
+  "step.desktop": "Instalando a tela",
   "step.connect": "Conectando aos modelos do POM",
   "step.starting": "Iniciando o Hermes Agent"
 }

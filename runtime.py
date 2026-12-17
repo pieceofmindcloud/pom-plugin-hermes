@@ -1,4 +1,11 @@
-"""Loopback dashboard bridge using Hermes PM's managed Python on every platform."""
+"""Loopback bridge to the Hermes Webapp, using Hermes PM's managed Python on every platform.
+
+The gateway serves the browser-hosted Hermes Desktop (the Webapp). Its browser
+credential stays here: the page holds only a placeholder, which the bridge
+replaces with the real token on every request.
+"""
+import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -11,6 +18,95 @@ import socket
 import subprocess
 import sys
 import time
+
+PREFIX = "/api/ui/plugins/hermes/proxy"
+# What the page keeps as its Webapp sign-in; never a credential.
+PLACEHOLDER = "pom"
+MAX_REWRITE = 16 * 1024 * 1024
+# The Webapp reads its grant from this tab's sessionStorage (browser-launch-session.ts).
+SEED = ("try{sessionStorage.setItem('hermes.webapp.session.v1:'+JSON.stringify([location.origin,"
+        + json.dumps(PREFIX).replace('"', "'") + "]),'" + PLACEHOLDER + "')}catch(e){}")
+
+
+def frame_policy(csp):
+    """Let POM's own origin frame the Webapp, which forbids every frame."""
+    return csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+
+
+def seed_page(html, csp):
+    """Sign the Webapp page in with the placeholder, allowing the script by its hash."""
+    if b"</head>" not in html:
+        return html, csp
+    html = html.replace(b"</head>", f"<script>{SEED}</script></head>".encode(), 1)
+    if csp and "script-src " in csp:
+        digest = base64.b64encode(hashlib.sha256(SEED.encode()).digest()).decode()
+        csp = csp.replace("script-src ", f"script-src 'sha256-{digest}' ", 1)
+    return html, csp
+
+
+def withhold_token(body):
+    """A child window's handoff answers with the credential: give the page the placeholder."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return b"{}"
+    if isinstance(payload, dict) and "token" in payload:
+        payload["token"] = PLACEHOLDER
+    return json.dumps(payload).encode()
+
+
+def dotenv_values(path, names):
+    """The plain values `names` take in a Hermes `.env`; Hermes loads that file over the process
+    environment, so a value there wins over the one the bridge passes."""
+    found = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, ValueError):
+        return found
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if sep and name in names:
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            elif " #" in value:
+                value = value.split(" #", 1)[0].rstrip()
+            found[name] = value
+    return found
+
+
+def api_server(home):
+    """`(environment, port, key)` of the Hermes API server POM's tools drive: a loopback listener
+    with a per-launch key, unless the Hermes `.env` already configures it (then its values)."""
+    own = dotenv_values(Path(home) / ".env", ("API_SERVER_KEY", "API_SERVER_PORT", "API_SERVER_HOST"))
+    key = own.get("API_SERVER_KEY") or secrets.token_urlsafe(32)
+    port = own.get("API_SERVER_PORT")
+    if not (port or "").isdigit() or not 0 < int(port) < 65536:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = str(reservation.getsockname()[1])
+    environment = {"API_SERVER_KEY": key, "API_SERVER_PORT": port,
+                   "API_SERVER_HOST": own.get("API_SERVER_HOST") or "127.0.0.1"}
+    return environment, int(port), key
+
+
+def write_browser_token(home):
+    """A fresh Webapp browser credential for this launch, user-only, where the gateway reads it
+    (gateway/webapp_listener.browser_session_token)."""
+    folder = Path(home) / "webapp"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(folder, 0o700)
+    token = secrets.token_urlsafe(32)
+    temporary = folder / f".session-token.{os.getpid()}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        output.write(token + "\n")
+    os.replace(temporary, folder / "session-token")
+    return token
 
 
 class Bridge(http.server.BaseHTTPRequestHandler):
@@ -28,10 +124,14 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         # Origin before attaching the private x-pom-plugin-token.
         target = self.server.target
         headers = {key: value for key, value in self.headers.items() if key.lower() not in
-                   ("host", "connection", "x-pom-plugin-token", "authorization", "cookie", "x-forwarded-prefix", "content-length", "transfer-encoding")}
+                   ("host", "connection", "x-pom-plugin-token", "authorization", "cookie", "x-forwarded-prefix",
+                    "x-hermes-session-token", "content-length", "transfer-encoding")}
+        if "text/html" in self.headers.get("Accept", ""):
+            # A page the bridge may rewrite must arrive uncompressed.
+            headers = {key: value for key, value in headers.items() if key.lower() != "accept-encoding"}
         headers["Host"] = f"127.0.0.1:{target}"
-        headers["X-Forwarded-Prefix"] = "/api/ui/plugins/hermes/proxy"
-        headers["Authorization"] = f"Bearer {self.server.hermes_token}"
+        headers["X-Forwarded-Prefix"] = PREFIX
+        headers["X-Hermes-Session-Token"] = self.server.hermes_token
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.websocket(headers, target)
             return
@@ -55,10 +155,27 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         try:
             connection.request(self.command, self.path, body, headers)
             response = connection.getresponse()
+            rewrite = self.rewriter(response)
+            if rewrite is not None:
+                body = response.read(MAX_REWRITE + 1)
+                if len(body) > MAX_REWRITE:
+                    raise OSError("Hermes page too large to rewrite")
+            csp = response.getheader("Content-Security-Policy")
+            if rewrite is not None:
+                body, csp = rewrite(body, csp)
             self.send_response_only(response.status, response.reason)
             for key, value in response.getheaders():
-                if key.lower() not in ("transfer-encoding", "connection", "content-length", "set-cookie", "x-frame-options"):
+                if key.lower() not in ("transfer-encoding", "connection", "content-length", "set-cookie", "x-frame-options",
+                                       "content-security-policy"):
                     self.send_header(key, value)
+            if csp:
+                self.send_header("Content-Security-Policy", frame_policy(csp))
+            if rewrite is not None:
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
@@ -71,6 +188,18 @@ class Bridge(http.server.BaseHTTPRequestHandler):
         finally:
             connection.close()
             self.close_connection = True
+
+    def rewriter(self, response):
+        """How this response must change before it reaches the page, or None to stream it."""
+        if response.status != 200:
+            return None
+        path = self.path.split("?", 1)[0]
+        if self.command == "POST" and path == "/webapp/window-session":
+            return lambda body, csp: (withhold_token(body), csp)
+        kind = response.getheader("Content-Type", "")
+        if self.command == "GET" and kind.startswith("text/html") and not response.getheader("Content-Encoding"):
+            return seed_page
+        return None
 
     def request_body(self, chunked, length):
         # POM streams request bodies with chunked encoding. Re-chunk to Hermes;
@@ -146,8 +275,8 @@ class Bridge(http.server.BaseHTTPRequestHandler):
 
 
 def adopt_orphans():
-    """Linux: Hermes detaches its gateway daemon and puts each TUI in its own
-    session; as subreaper the bridge inherits them instead of PID 1, so closing
+    """Linux: Hermes detaches some children (each TUI and terminal in its own
+    session); as subreaper the bridge inherits them instead of PID 1, so closing
     the plugin finds and reaps every one."""
     if not sys.platform.startswith("linux"):
         return False
@@ -159,7 +288,7 @@ def adopt_orphans():
 
 
 def reap_orphans(keep):
-    """Collect adopted zombies, leaving `keep` (the Popen dashboard) to Popen."""
+    """Collect adopted zombies, leaving `keep` (the Popen gateway) to Popen."""
     while True:
         try:
             info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -212,7 +341,7 @@ def hermes_processes(root, home):
 
 
 def stop_hermes(child, home, grace=2.0):
-    """End the dashboard and everything Hermes left running for this home."""
+    """End the gateway and everything Hermes left running for this home."""
     if os.name == "nt":
         targets = {child.pid} | hermes_processes(child.pid, home)
         for pid in targets:
@@ -241,9 +370,9 @@ def stop_hermes(child, home, grace=2.0):
     print(f"stopped {len(signalled)} Hermes processes in {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
 
 
-def watch_dashboard(child, home=None, interval=2.0):
-    """End the bridge when its dashboard exits: the supervisor watches the
-    bridge, so a dashboard dead under a live bridge would go unnoticed."""
+def watch_hermes(child, home=None, interval=2.0):
+    """End the bridge when its gateway exits: the supervisor watches the
+    bridge, so a gateway dead under a live bridge would go unnoticed."""
     import threading
 
     def watch():
@@ -258,6 +387,29 @@ def watch_dashboard(child, home=None, interval=2.0):
     threading.Thread(target=watch, daemon=True).start()
 
 
+def wait_ready(child, port, token, seconds=180.0):
+    """Wait until the gateway serves the Webapp page: its port opens before the
+    page is mounted, and answers 503 until then."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError("Hermes gateway exited; see gateway.log")
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("GET", "/", headers={"X-Forwarded-Prefix": PREFIX, "X-Hermes-Session-Token": token,
+                                                    "Accept": "text/html"})
+            response = connection.getresponse()
+            response.read()
+            if response.status == 200:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
+        time.sleep(0.5)
+    raise RuntimeError("Hermes gateway did not start; see gateway.log")
+
+
 def serve(base, home, workspace):
     adopt_orphans()
     # PDEATHSIG and POM stopping the host arrive as SIGTERM: still run the cleanup.
@@ -265,43 +417,48 @@ def serve(base, home, workspace):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    hermes_token = secrets.token_urlsafe(32)
+    hermes_token = write_browser_token(home)
     env = os.environ.copy()
+    # The gateway keeps the Webapp's credential in the home; a provisioned one would be a second key.
+    env.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
     env.update({"HERMES_HOME": str(home), "HERMES_RUNTIME_DIR": str(base / "tools"),
-                "HERMES_DASHBOARD_SESSION_TOKEN": hermes_token, "PYTHONPATH": str(base / "source")})
+                "PYTHONPATH": str(base / "source")})
+    # The default terminal.cwd (".") sends the gateway's agents to MESSAGING_CWD, else HOME
+    # (Hermes's own home here): point them at POM's workspace.
+    env.setdefault("MESSAGING_CWD", str(workspace))
     if os.name != "nt":
         env["HOME"] = str(home)
     else:
         env["USERPROFILE"] = str(home)
-    log = (base / "dashboard.log").open("ab", buffering=0)
-    child = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "dashboard", "--no-open",
-                              "--host", "127.0.0.1", "--port", str(port)],
+    # Hermes's Bot Desktop (Xvnc + Xfce, `src/desktop.rs`) is installed without root under the
+    # plugin; Hermes finds its programs by name.
+    desktop = base / "desktop"
+    if (desktop / ".ready").is_file():
+        env["PATH"] = os.pathsep.join([str(desktop / "bin"), env.get("PATH") or "/usr/bin:/bin"])
+    # The API server POM's MCP tools use (`src/tools.rs`); its port and key go only to the supervisor.
+    api_environment, api_port, api_key = api_server(home)
+    env.update(api_environment)
+    log = (base / "gateway.log").open("ab", buffering=0)
+    child = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run", "--replace",
+                              "--listen", f"127.0.0.1:{port}"],
                              cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                              stdout=log, stderr=log, start_new_session=(os.name != "nt"),
                              creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0))
     try:
-        for _ in range(120):
-            if child.poll() is not None:
-                raise RuntimeError("Hermes dashboard exited; see dashboard.log")
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(1)
-        else:
-            raise RuntimeError("Hermes dashboard did not start; see dashboard.log")
+        wait_ready(child, port, hermes_token)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bridge)
         server.daemon_threads = True
         server.secret = secrets.token_hex(32)
         server.hermes_token = hermes_token
         server.target = port
-        print(json.dumps({"status": "ready", "port": server.server_port, "token": server.secret}), flush=True)
+        print(json.dumps({"status": "ready", "port": server.server_port, "token": server.secret,
+                          "api": {"port": api_port, "key": api_key}}), flush=True)
         import threading
         threading.Thread(target=server.serve_forever, daemon=True).start()
         if os.name != "nt":
             threading.Thread(target=lambda: [reap_orphans(child.pid) or time.sleep(5) for _ in iter(int, 1)],
                              daemon=True).start()
-        watch_dashboard(child, home)
+        watch_hermes(child, home)
         while sys.stdin.buffer.read(1):
             pass
         server.shutdown()

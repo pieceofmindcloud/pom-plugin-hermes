@@ -9,6 +9,164 @@
     "network": "internet",
     "listen": "loopback",
     "gpu": false,
+    "tmp": true,
     "mcp": true
+  },
+  "tools": {
+    "summary": "Hermes Agent on this machine: give it work in a new or existing chat, follow and steer its runs, answer its approvals, read its chats.",
+    "list": [
+      {
+        "name": "list_chats",
+        "description": "List Hermes Agent's chats (sessions), most recent first: id, title, source, model and when they were active. search filters by title.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "search": {
+              "type": "string",
+              "description": "Text in the chat title"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "How many chats (default 20)"
+            }
+          }
+        }
+      },
+      {
+        "name": "send_message",
+        "description": "Give Hermes Agent a task or a message. Without chat it starts a new chat; with chat it continues that one with its history. Returns within a few seconds with run_id and chat; a run that fails as it starts (its model is not available, say) returns that error here instead. Do not poll: the end arrives as a run.finished event (run.failed, run.cancelled) with Hermes's answer in output, and run.needs_approval when Hermes asks before running a command (answer it with answer_approval). Hermes works in the POM workspace with its own tools, skills and memory.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "description": "The task or message"
+            },
+            "chat": {
+              "type": "string",
+              "description": "A chat id from list_chats or a previous send_message, to continue it"
+            },
+            "model": {
+              "type": "string",
+              "description": "A POM model id from pom.list_models for this run; Hermes's configured model when omitted"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      },
+      {
+        "name": "read_run",
+        "description": "Read a run's status (queued, running, waiting_for_approval, completed, failed, cancelled), its answer in output, its error and a pending approval request.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "description": "The run id from send_message"
+            }
+          },
+          "required": [
+            "run_id"
+          ]
+        }
+      },
+      {
+        "name": "read_chat",
+        "description": "Read the latest messages of a Hermes chat, tool calls included in short.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "chat": {
+              "type": "string",
+              "description": "The chat id"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "How many messages (default 20)"
+            }
+          },
+          "required": [
+            "chat"
+          ]
+        }
+      },
+      {
+        "name": "steer_run",
+        "description": "Add guidance to a running run without stopping it; Hermes reads it at its next step.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "description": "The run id from send_message"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "text"
+          ]
+        }
+      },
+      {
+        "name": "stop_run",
+        "description": "Stop a running run; the chat keeps what was done so far.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "description": "The run id from send_message"
+            }
+          },
+          "required": [
+            "run_id"
+          ]
+        }
+      },
+      {
+        "name": "answer_approval",
+        "description": "Answer Hermes's request to run a command it considers dangerous (the approval in run.needs_approval or read_run): once allows it this time, session for the rest of this chat, always from now on, deny refuses it.",
+        "destructive": true,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string",
+              "description": "The run id from send_message"
+            },
+            "choice": {
+              "type": "string",
+              "enum": [
+                "once",
+                "session",
+                "always",
+                "deny"
+              ]
+            }
+          },
+          "required": [
+            "run_id",
+            "choice"
+          ]
+        }
+      },
+      {
+        "name": "list_models",
+        "description": "List the providers and models Hermes Agent is configured with, including POM's models under the pom provider, and its current default.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    ]
   }
 }

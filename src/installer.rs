@@ -10,13 +10,18 @@ use std::{
     time::Duration,
 };
 
-pub const REV: &str = "5894e750c3dba980d43b25aa29e3958149ba2c61";
-const SOURCE_SHA: &str = "c6a3a8abdcebe82bc634761186b0fc51438bf5da06254ce0f486a3d6167ed1be";
-const SOURCE_URL: &str = "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/5894e750c3dba980d43b25aa29e3958149ba2c61";
+pub const REV: &str = "bfc3c81caa2837c53baa6930c3c9a458b1c0acc0";
+const SOURCE_SHA: &str = "41e366fd7c6e271b73d0192f5bd4a54dadf8c37b25f5b671499c4fbefba2f413";
+const SOURCE_URL: &str = "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0";
 const MAX_SOURCE: u64 = 512 * 1024 * 1024;
 const MAX_UV: u64 = 100 * 1024 * 1024;
-const PROXY_BASE: &str = "/api/ui/plugins/hermes/proxy/";
-const WEB_MARKER: &str = ".pom-prefixed-web-v1";
+/// The browser-hosted Hermes Desktop (the Webapp) the gateway serves to the POM screen.
+const WEBAPP_INDEX: &str = "apps/desktop/dist-webapp/index.html";
+/// What `.installed` holds once this source is installed with every package
+/// the plugin asks Hermes PM for (cua-driver since computer use came in).
+fn install_stamp() -> String {
+    format!("{SOURCE_SHA} cua-driver")
+}
 
 #[derive(Clone, Copy)]
 struct Artifact {
@@ -46,6 +51,7 @@ pub enum Step {
     Python,
     Packages,
     Dashboard,
+    Desktop,
     Connect,
 }
 
@@ -57,6 +63,7 @@ impl Step {
             Step::Python => "python",
             Step::Packages => "packages",
             Step::Dashboard => "dashboard",
+            Step::Desktop => "desktop",
             Step::Connect => "connect",
         }
     }
@@ -73,19 +80,65 @@ pub enum InstallMode {
 }
 
 pub fn install_mode(base: &Path) -> InstallMode {
-    match fs::read_to_string(base.join(".installed")) {
-        Err(_) => InstallMode::Fresh,
-        Ok(sha)
-            if sha == SOURCE_SHA
-                && base.join("source/hermes_cli/web_dist/index.html").is_file() =>
-        {
-            InstallMode::Installed
-        }
-        Ok(_) => InstallMode::Update,
+    if !base.join(".installed").exists() {
+        InstallMode::Fresh
+    } else if source_installed(base) && !desktop_needed(base) {
+        InstallMode::Installed
+    } else {
+        InstallMode::Update
     }
 }
 
-fn download(
+/// The pinned source is installed and its Webapp built.
+fn source_installed(base: &Path) -> bool {
+    fs::read_to_string(base.join(".installed")).is_ok_and(|stamp| stamp == install_stamp())
+        && base.join("source").join(WEBAPP_INDEX).is_file()
+}
+
+/// Whether this host should get Hermes's Bot Desktop and has not got it yet.
+fn desktop_needed(base: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::desktop::needed(base);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = base;
+        false
+    }
+}
+
+/// One line in `install.log`, for what Hermes can run without.
+fn log_line(base: &Path, line: &str) {
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base.join("install.log"))
+        .and_then(|mut log| writeln!(log, "{line}"));
+}
+
+/// Install the Bot Desktop (Linux). Hermes runs without it, so a failure is
+/// only logged, and the next start tries again.
+fn ensure_desktop(
+    base: &Path,
+    run: &mut dyn FnMut(Command) -> Result<(), String>,
+    report: &mut dyn FnMut(Step, Option<f64>),
+) {
+    #[cfg(target_os = "linux")]
+    if crate::desktop::needed(base) {
+        report(Step::Desktop, Some(0.0));
+        if let Err(error) =
+            crate::desktop::ensure(base, &mut |done| report(Step::Desktop, Some(done)), run)
+        {
+            log_line(
+                base,
+                &format!("Hermes screen (Bot Desktop) not installed: {error}"),
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (base, run, report);
+}
+
+pub(crate) fn download(
     url: &str,
     target: &Path,
     sha: &str,
@@ -165,7 +218,9 @@ fn safe_file(path: &Path) -> bool {
 }
 fn extract_source(archive: &Path, base: &Path) -> Result<PathBuf, String> {
     let source = base.join("source");
-    if source.join(".verified").is_file() && source.join("pm/lock.json").is_file() {
+    // `.verified` names the pinned archive this plugin extracted there.
+    let verified = fs::read_to_string(source.join(".verified")).ok();
+    if verified.as_deref() == Some(SOURCE_SHA) && source.join("pm/lock.json").is_file() {
         return Ok(source);
     }
     let stage = base.join("source.partial");
@@ -215,14 +270,23 @@ fn extract_source(archive: &Path, base: &Path) -> Result<PathBuf, String> {
         return Err("Verified Hermes source is incomplete".into());
     }
     fs::write(stage.join(".verified"), SOURCE_SHA).map_err(|_| "Cannot mark Hermes source")?;
-    // Never overwrite a checkout containing a prior user install.
+    let previous = base.join("source.previous");
     if source.exists() {
-        return Err(
-            "Hermes source already exists without a verified install; move it aside to retry"
-                .into(),
-        );
+        // Never overwrite a checkout this plugin did not extract. One it verified
+        // from another pin holds no user data (that lives in HERMES_HOME): an
+        // update replaces it.
+        if verified.is_none() {
+            return Err(
+                "Hermes source already exists without a verified install; move it aside to retry"
+                    .into(),
+            );
+        }
+        let _ = fs::remove_dir_all(&previous);
+        fs::rename(&source, &previous)
+            .map_err(|_| "Cannot move the previous Hermes source aside")?;
     }
     fs::rename(&stage, &source).map_err(|_| "Cannot publish Hermes source")?;
+    let _ = fs::remove_dir_all(&previous);
     Ok(source)
 }
 
@@ -360,51 +424,27 @@ fn find_python(base: &Path) -> Result<PathBuf, String> {
     Err("Managed Python executable missing".into())
 }
 
-fn configure_web_base(source: &Path) -> Result<(), String> {
-    let config_path = source.join("web/vite.config.ts");
-    let config = fs::read_to_string(&config_path).map_err(|_| "Hermes web build config missing")?;
-    let assignment = format!("  base: {PROXY_BASE:?},\n");
-    if config.contains(&assignment) {
-        return Ok(());
-    }
-    let anchor = "export default defineConfig({\n";
-    if !config.contains(anchor) {
-        return Err("Pinned Hermes web build config changed unexpectedly".into());
-    }
-    fs::write(
-        config_path,
-        config.replacen(anchor, &format!("{anchor}{assignment}"), 1),
-    )
-    .map_err(|_| "Cannot configure prefixed Hermes dashboard".to_owned())
-}
-
-fn web_is_prefixed(source: &Path) -> bool {
-    fs::read_to_string(source.join("hermes_cli/web_dist/index.html"))
-        .is_ok_and(|html| html.contains("/api/ui/plugins/hermes/proxy/assets/"))
-}
-
-fn ensure_web_base(
+/// Build the Webapp renderer with Hermes's own builder. The gateway rewrites its
+/// asset URLs and base path for POM's `X-Forwarded-Prefix` at request time, so the
+/// upstream bundle is served unchanged.
+fn ensure_webapp(
     base: &Path,
     home: &Path,
     python: &Path,
     source: &Path,
     run: &mut impl FnMut(Command) -> Result<(), String>,
 ) -> Result<(), String> {
-    if source.join(WEB_MARKER).is_file() && web_is_prefixed(source) {
+    if source.join(WEBAPP_INDEX).is_file() {
         return Ok(());
     }
-    configure_web_base(source)?;
     let mut web = Command::new(python);
-    web.args(["-c", "from pathlib import Path; from pm.environments import activate_dependencies; from hermes_cli.source_build import source_build_env, prepare_source_dependencies, build_source_web; root=Path.cwd(); activate_dependencies(root); env=source_build_env(explicit=True); prepare_source_dependencies(root, ('web',), env=env, explicit=True); build_source_web(root, env=env)"]);
+    web.args(["-c", "from pathlib import Path; from pm.environments import activate_dependencies; root=Path.cwd(); activate_dependencies(root); from hermes_cli.webapp import prepare_webapp_renderer; prepare_webapp_renderer(root, explicit=True)"]);
     environment(&mut web, base, home, source);
     run(web)?;
-    if !web_is_prefixed(source) {
-        return Err(
-            "Hermes dashboard assets do not use the POM proxy path; see install.log".into(),
-        );
+    if !source.join(WEBAPP_INDEX).is_file() {
+        return Err("Hermes Webapp was not built; see install.log".into());
     }
-    fs::write(source.join(WEB_MARKER), PROXY_BASE)
-        .map_err(|_| "Cannot mark Hermes dashboard build".to_owned())
+    Ok(())
 }
 
 /// Register a named POM provider with Hermes's own configuration API. The
@@ -415,6 +455,7 @@ pub fn register_pom(
     python: &Path,
     url: &str,
     key: &str,
+    mcp: Option<&crate::context::Mcp>,
     mut run: impl FnMut(Command) -> Result<(), String>,
 ) -> Result<(), String> {
     let script = base.join("pom_provider.py");
@@ -423,6 +464,10 @@ pub fn register_pom(
     let source = base.join("source");
     let mut command = Command::new(python);
     command.arg(script).arg(url).env("POM_GATEWAY_KEY", key);
+    // POM's /mcp, so Hermes's agents see POM's and the other plugins' tools.
+    if let Some(mcp) = mcp {
+        command.arg(&mcp.url).env("POM_MCP_SECRET", &mcp.api_key);
+    }
     environment(&mut command, base, home, &source);
     run(command)
 }
@@ -437,9 +482,10 @@ pub fn ensure(
 ) -> Result<PathBuf, String> {
     let source = base.join("source");
     let marker = base.join(".installed");
-    if install_mode(base) == InstallMode::Installed {
+    if source_installed(base) {
         let python = find_python(base)?;
-        ensure_web_base(base, home, &python, &source, &mut run)?;
+        ensure_webapp(base, home, &python, &source, &mut run)?;
+        ensure_desktop(base, &mut run, &mut report);
         return Ok(python);
     }
     let source_archive = base.join("source.tar.gz");
@@ -476,22 +522,26 @@ pub fn ensure(
     run(python_install)?;
     let python = find_python(base)?;
     let mut pm = Command::new(&python);
-    pm.args([
-        "-m",
-        "pm.cli",
-        "install",
-        "--without",
-        "agent-browser",
-        "--without",
-        "cua-driver",
-    ]);
+    pm.args(["-m", "pm.cli", "install", "--without", "chromium"]);
     environment(&mut pm, base, home, &source);
     report(Step::Packages, None);
     run(pm)?;
+    // Computer use: cua-driver drives the real screen on macOS and Windows and
+    // the Bot Desktop on Linux. Earlier installs declined it (`--without`),
+    // which Hermes PM remembers; naming it opts back in. Hermes runs without it.
+    let mut cua = Command::new(&python);
+    cua.args(["-m", "pm.cli", "install", "cua-driver"]);
+    environment(&mut cua, base, home, &source);
+    if let Err(error) = run(cua) {
+        log_line(
+            base,
+            &format!("Hermes computer use (cua-driver) not installed: {error}"),
+        );
+    }
     seed_config(home, &source)?;
-    configure_web_base(&source)?;
     // The upstream installer's own completion tail builds the TUI and web
-    // dashboard, syncs skills, migrates config and writes its source stamp.
+    // dashboard, syncs skills, migrates config and writes its source stamp;
+    // the Webapp the plugin serves is built after it.
     let mut completion = Command::new(&python);
     completion
         .args([
@@ -506,14 +556,9 @@ pub fn ensure(
     environment(&mut completion, base, home, &source);
     report(Step::Dashboard, None);
     run(completion)?;
-    if !web_is_prefixed(&source) {
-        return Err(
-            "Hermes dashboard assets do not use the POM proxy path; see install.log".into(),
-        );
-    }
-    fs::write(source.join(WEB_MARKER), PROXY_BASE)
-        .map_err(|_| "Cannot mark Hermes dashboard build".to_owned())?;
-    fs::write(marker, SOURCE_SHA).map_err(|_| "Cannot mark Hermes installation")?;
+    ensure_webapp(base, home, &python, &source, &mut run)?;
+    fs::write(marker, install_stamp()).map_err(|_| "Cannot mark Hermes installation")?;
+    ensure_desktop(base, &mut run, &mut report);
     let _ = fs::remove_file(source_archive);
     Ok(python)
 }
@@ -525,18 +570,32 @@ mod tests {
     fn install_mode_tells_fresh_update_and_installed_apart() {
         let base = std::env::temp_dir().join(format!("pom-hermes-mode-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("source/hermes_cli/web_dist")).unwrap();
+        fs::create_dir_all(base.join("source/apps/desktop/dist-webapp")).unwrap();
         assert_eq!(install_mode(&base), InstallMode::Fresh);
         fs::write(base.join(".installed"), "another-sha").unwrap();
         assert_eq!(install_mode(&base), InstallMode::Update);
         fs::write(base.join(".installed"), SOURCE_SHA).unwrap();
+        fs::write(base.join("source").join(WEBAPP_INDEX), "<html>").unwrap();
         assert_eq!(
             install_mode(&base),
             InstallMode::Update,
-            "no dashboard build yet"
+            "installed before cua-driver"
         );
-        fs::write(base.join("source/hermes_cli/web_dist/index.html"), "<html>").unwrap();
-        assert_eq!(install_mode(&base), InstallMode::Installed);
+        fs::remove_file(base.join("source").join(WEBAPP_INDEX)).unwrap();
+        fs::write(base.join(".installed"), install_stamp()).unwrap();
+        assert_eq!(
+            install_mode(&base),
+            InstallMode::Update,
+            "no Webapp build yet"
+        );
+        fs::write(base.join("source").join(WEBAPP_INDEX), "<html>").unwrap();
+        // A Linux host that can run the Bot Desktop updates until it has it.
+        let expected = if desktop_needed(&base) {
+            InstallMode::Update
+        } else {
+            InstallMode::Installed
+        };
+        assert_eq!(install_mode(&base), expected);
         fs::remove_dir_all(&base).unwrap();
     }
     #[test]
@@ -580,7 +639,55 @@ mod tests {
         )
         .unwrap();
         assert!(python.is_file());
-        assert!(base.join("source/hermes_cli/web_dist/index.html").is_file());
+        assert!(base.join("source").join(WEBAPP_INDEX).is_file());
+        // The Bot Desktop, as Hermes itself sees it: its own screen CLI finds
+        // every program it needs and starts the screen, without root.
+        #[cfg(target_os = "linux")]
+        if crate::desktop::host().is_some() {
+            assert!(
+                !desktop_needed(&base),
+                "Bot Desktop missing; see install.log"
+            );
+            let source = base.join("source");
+            let screen = |action: &str| {
+                let mut command = Command::new(&python);
+                command.args(["-m", "hermes_cli.main", "computer-use", "screen", action]);
+                if action == "status" {
+                    command.arg("--json");
+                }
+                environment(&mut command, &base, &home, &source);
+                command
+                    .env("HERMES_HOME", &home)
+                    .env("PYTHONPATH", &source)
+                    .env(
+                        "PATH",
+                        format!(
+                            "{}:{}:/usr/bin:/bin",
+                            base.join("desktop/bin").display(),
+                            base.join("blocked-bin").display()
+                        ),
+                    );
+                let output = command.output().unwrap();
+                eprintln!(
+                    "screen {action}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            };
+            let status = screen("status");
+            let status: serde_json::Value =
+                serde_json::from_str(&status[status.find('{').unwrap()..]).unwrap();
+            assert_eq!(status["missing"], serde_json::json!([]), "{status}");
+            assert_eq!(status["installed"], true, "{status}");
+            screen("start");
+            let running: serde_json::Value = {
+                let text = screen("status");
+                serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap()
+            };
+            screen("stop");
+            assert_eq!(running["running"], true, "{running}");
+        }
         let run_step = |mut command: Command| -> Result<(), String> {
             #[cfg(unix)]
             command.env(
@@ -603,6 +710,10 @@ mod tests {
             &python,
             "http://127.0.0.1:65432/v1",
             "sk-pom-e2e-fake",
+            Some(&crate::context::Mcp {
+                url: "http://127.0.0.1:65432/mcp".into(),
+                api_key: "sk-plugin-tools-e2e-fake".into(),
+            }),
             run_step,
         )
         .unwrap();
@@ -632,8 +743,8 @@ mod tests {
         io::BufReader::new(bridge.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let ready: serde_json::Value =
-            serde_json::from_str(&line).expect("dashboard did not start; see bridge-test.log");
+        let ready: serde_json::Value = serde_json::from_str(&line)
+            .expect("Hermes did not start; see bridge-test.log and gateway.log");
         let port = ready["port"].as_u64().unwrap();
         let token = ready["token"].as_str().unwrap();
         let agent = ureq::AgentBuilder::new()
@@ -644,39 +755,83 @@ mod tests {
             let response = agent
                 .get(&url)
                 .set("x-pom-plugin-token", token)
+                .set("accept", "text/html")
                 .call()
                 .unwrap();
             assert_eq!(response.status(), 200);
+            let csp = response
+                .header("content-security-policy")
+                .unwrap_or_default()
+                .to_owned();
             let body = response.into_string().unwrap();
             assert!(!body.is_empty());
+            if path == "/" {
+                // The Webapp, framed by POM and signed in with the bridge's placeholder.
+                assert!(body.contains("__HERMES_UI_SURFACE__=\"webapp\""), "{body}");
+                assert!(body.contains("hermes.webapp.session.v1"), "{body}");
+                assert!(
+                    body.contains("__HERMES_BASE_PATH__=\"/api/ui/plugins/hermes/proxy\""),
+                    "{body}"
+                );
+                assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+            }
         }
+        // Without POM's per-launch token the bridge refuses.
+        let direct = agent
+            .get(&format!("http://127.0.0.1:{port}/api/status"))
+            .call();
+        assert!(matches!(direct, Err(ureq::Error::Status(401, _))));
+        // POM's MCP tools drive the Hermes API server the bridge enabled.
+        use serde_json::{json, Value};
+        let api_port = ready["api"]["port"].as_u64().unwrap() as u16;
+        let api_key = ready["api"]["key"].as_str().unwrap().to_owned();
+        let tool = |name: &str, arguments: Value| -> (u16, Value) {
+            let (method, path, body) = crate::tools::route(name, &arguments).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                // The API server connects shortly after the Webapp is up.
+                match crate::tools::http(api_port, &api_key, method, &path, body.as_ref()) {
+                    Ok((status, text)) => {
+                        return (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+                    }
+                    Err(error) if std::time::Instant::now() > deadline => panic!("{error}"),
+                    Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                }
+            }
+        };
+        let (status, chats) = tool("list_chats", json!({}));
+        assert_eq!(status, 200, "{chats}");
+        let (status, models) = tool("list_models", json!({}));
+        assert_eq!(status, 200, "{models}");
+        let (status, admitted) = tool("send_message", json!({"text": "Reply with the word pong."}));
+        assert!(status < 400, "{admitted}");
+        let run_id = admitted["run_id"].as_str().unwrap().to_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let record = loop {
+            let (status, record) = tool("read_run", json!({"run_id": run_id}));
+            assert_eq!(status, 200, "{record}");
+            if let Some(event) = crate::tools::event_for(&run_id, &record) {
+                if event.0 != "run.needs_approval" {
+                    break record;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run did not end: {record}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        // No model answers in this sandbox: the run still ends, in its own chat.
+        eprintln!("run ended: {record}");
+        assert!(
+            record["session_id"].as_str().is_some_and(|s| !s.is_empty()),
+            "{record}"
+        );
+        let chat = record["session_id"].as_str().unwrap();
+        let (status, messages) = tool("read_chat", json!({"chat": chat}));
+        assert_eq!(status, 200, "{messages}");
         drop(bridge.stdin.take());
         assert!(bridge.wait().unwrap().success());
-    }
-
-    #[test]
-    fn web_base_patch_is_precise_and_idempotent() {
-        let base = std::env::temp_dir().join(format!("hermes-vite-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let source = base.join("source");
-        fs::create_dir_all(source.join("web")).unwrap();
-        fs::write(
-            source.join("web/vite.config.ts"),
-            "export default defineConfig({\n  plugins: [],\n})\n",
-        )
-        .unwrap();
-        configure_web_base(&source).unwrap();
-        let text = fs::read_to_string(source.join("web/vite.config.ts")).unwrap();
-        assert_eq!(text.matches("base:").count(), 1);
-        assert!(text.contains(&format!("base: {PROXY_BASE:?},")));
-        configure_web_base(&source).unwrap();
-        fs::write(
-            source.join("web/vite.config.ts"),
-            "export default defineConfig({ plugins: [] })\n",
-        )
-        .unwrap();
-        assert!(configure_web_base(&source).is_err());
-        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
@@ -700,6 +855,54 @@ mod tests {
             fs::read_to_string(home.join("config.yaml")).unwrap(),
             "default: true"
         );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn update_replaces_an_older_verified_source_only() {
+        let base = std::env::temp_dir().join(format!("hermes-source-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let archive = base.join("source.tar.gz");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(&archive).unwrap(),
+            flate2::Compression::fast(),
+        ));
+        for name in ["pm/lock.json", "hermes_cli/main.py"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                format!("hermes-agent-{REV}/{name}"),
+                &b"{}"[..],
+            )
+            .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let source = base.join("source");
+        fs::create_dir_all(source.join("pm")).unwrap();
+        fs::write(source.join("pm/lock.json"), "old").unwrap();
+        assert!(
+            extract_source(&archive, &base).is_err(),
+            "unverified checkout"
+        );
+        fs::write(source.join(".verified"), "another-sha").unwrap();
+        extract_source(&archive, &base).unwrap();
+        assert_eq!(
+            fs::read_to_string(source.join("pm/lock.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join(".verified")).unwrap(),
+            SOURCE_SHA
+        );
+        assert!(!base.join("source.previous").exists());
+        // The current pin is reused as it is.
+        fs::write(source.join("marker"), "kept").unwrap();
+        extract_source(&archive, &base).unwrap();
+        assert!(source.join("marker").is_file());
         let _ = fs::remove_dir_all(base);
     }
 

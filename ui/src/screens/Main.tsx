@@ -12,7 +12,7 @@ type Status = {
 const URL = "/api/ui/plugins/hermes/proxy/";
 
 /**
- * The Hermes dashboard, behind POM's own loader and installer (host version 7).
+ * The Hermes Webapp, behind POM's own loader and installer (host version 7).
  * The screen draws no loading state of its own: it maps the supervisor's status
  * to `loader.*` and installs by itself the first time someone opens it.
  */
@@ -28,7 +28,7 @@ export function Main() {
   const mode = useRef<Status["mode"]>(undefined);
   // The install was asked for once already in this mount.
   const asked = useRef(false);
-  // The dashboard was on screen, so a later error means it stopped.
+  // Hermes was on screen, so a later error means it stopped.
   const opened = useRef(false);
 
   const load = useCallback(() => {

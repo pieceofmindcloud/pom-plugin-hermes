@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Operating system for the full install and dashboard test
+        description: Operating system for the full install and live Webapp test
         type: choice
         required: true
         default: windows-latest
@@ -37,7 +37,7 @@ jobs:
           ./scripts/build-ui.sh
           cargo build --locked --release
           test -f target/release/pom_plugin_hermes.dll
-      - name: Install Hermes and test the live authenticated dashboard
+      - name: Install Hermes and test the live authenticated Webapp
         shell: bash
         run: |
           if ! cargo test --locked installer::tests::installs_without_system_python_git_or_curl -- --ignored --nocapture > install-smoke.log 2>&1; then

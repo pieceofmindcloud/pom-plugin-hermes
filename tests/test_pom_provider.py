@@ -98,6 +98,33 @@ class PomProviderTests(unittest.TestCase):
         )
         self.assertNotIn("POM_API_KEY", (self.home / ".env").read_text())
 
+    def test_registers_poms_mcp_with_the_key_only_in_env(self):
+        url, mcp = "http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/mcp"
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.module.connect(url, "sk-pom", mcp, "sk-plugin-tools-1")
+        server = self.state["config"]["mcp_servers"]["pom"]
+        self.assertEqual(server, {"url": mcp, "headers": {"Authorization": "Bearer ${POM_MCP_KEY}"}})
+        self.assertNotIn("sk-plugin-tools", json.dumps(self.state["config"]))
+        env_text = (self.home / ".env").read_text()
+        self.assertIn("POM_MCP_KEY=sk-plugin-tools-1\n", env_text)
+        self.assertIn("POM_API_KEY=sk-pom\n", env_text)
+        # A rotated key replaces the old one; the entry stays as it is.
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.module.connect(url, "sk-pom", mcp, "sk-plugin-tools-2")
+        env_text = (self.home / ".env").read_text()
+        self.assertIn("POM_MCP_KEY=sk-plugin-tools-2\n", env_text)
+        self.assertNotIn("sk-plugin-tools-1", env_text)
+        with self.assertRaises(ValueError):
+            self.module.connect(url, "sk-pom", "https://evil.example/mcp", "sk-x")
+
+    def test_never_takes_over_a_users_own_pom_mcp_server(self):
+        mine = {"url": "http://127.0.0.1:9/mcp", "headers": {"Authorization": "Bearer mine"}}
+        self.state["config"] = {"mcp_servers": {"pom": dict(mine)}}
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            self.module.connect("http://127.0.0.1:8080/v1", "sk-pom", "http://127.0.0.1:8080/mcp", "sk-t")
+        self.assertEqual(self.state["config"]["mcp_servers"]["pom"], mine)
+        self.assertNotIn("POM_MCP_KEY", (self.home / ".env").read_text())
+
     def test_reruns_are_idempotent_and_preserve_other_secrets(self):
         url = "http://127.0.0.1:8080/v1"
         (self.home / ".env").write_text("OTHER=keep\n")

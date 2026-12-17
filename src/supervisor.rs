@@ -1,4 +1,4 @@
-//! Background install and supervised Hermes dashboard. IPC never waits for a download.
+//! Background install and the supervised Hermes gateway bridge. IPC never waits for a download.
 use crate::{
     context::Context,
     installer::{self, InstallMode, Step},
@@ -28,6 +28,8 @@ pub struct Status {
     pub detail: String,
     port: Option<u16>,
     token: Option<String>,
+    /// The Hermes API server POM's tools drive: `(port, key)`, never public.
+    api: Option<(u16, String)>,
     /// While installing: the current step, when it started and, for a
     /// download, the fraction done.
     step: Option<(Step, Instant, Option<f64>)>,
@@ -41,6 +43,7 @@ impl Status {
             detail: detail.into(),
             port: None,
             token: None,
+            api: None,
             step: None,
             mode: None,
         }
@@ -57,6 +60,10 @@ impl Status {
             }
         }
         public
+    }
+    /// The Hermes API server's `(port, key)` while Hermes is ready.
+    pub fn api(&self) -> Option<(u16, String)> {
+        self.api.clone().filter(|_| self.phase == "ready")
     }
     pub fn upstream(&self) -> Value {
         if self.phase == "ready" {
@@ -76,7 +83,8 @@ fn weights(step: Step) -> (f64, f64, f64) {
         Step::Uv => (5.0, 8.0, 0.0),
         Step::Python => (8.0, 20.0, 30.0),
         Step::Packages => (20.0, 75.0, 180.0),
-        Step::Dashboard => (75.0, 95.0, 90.0),
+        Step::Dashboard => (75.0, 88.0, 90.0),
+        Step::Desktop => (88.0, 95.0, 0.0),
         Step::Connect => (95.0, 100.0, 5.0),
     }
 }
@@ -111,6 +119,14 @@ impl Supervisor {
             busy: Mutex::new(false),
         })
     }
+    /// The node's loopback plugin-host API, for the tools' events.
+    pub fn host_api(&self) -> Option<crate::context::HostApi> {
+        self.context.lock().unwrap().host_api.clone()
+    }
+    /// Whether a Hermes installation exists, so a tool call may start it.
+    pub fn installed(&self) -> bool {
+        plugin_directory().is_ok_and(|base| base.join(".installed").exists())
+    }
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -118,17 +134,38 @@ impl Supervisor {
         *self.status.lock().unwrap() = Status::new(phase, detail);
     }
     pub fn configure(self: &Arc<Self>, context: Context) {
-        *self.context.lock().unwrap() = context.clone();
+        let mcp_changed = {
+            let mut current = self.context.lock().unwrap();
+            let changed = current.mcp != context.mcp;
+            *current = context;
+            changed
+        };
         // After a restart, keep the operator's Hermes configuration and start
         // the existing installation. A new install starts when someone opens
         // the Hermes screen: opening it is the opt-in.
         if let Ok(base) = plugin_directory() {
             if base.join(".installed").exists() {
-                self.launch(None);
+                if mcp_changed {
+                    // POM's /mcp key arrived (first grant) or was replaced:
+                    // `register_pom` writes it and the gateway reads it only
+                    // when it starts, so a running Hermes starts again.
+                    self.relaunch();
+                } else {
+                    self.launch(None);
+                }
             }
         }
     }
-    /// `None` while another launch runs; `Some(false)` when the dashboard is
+
+    /// Starts Hermes again even when it is ready (`start` stops the running one).
+    fn relaunch(self: &Arc<Self>) {
+        if self.begin_launch(true) != Some(true) {
+            return;
+        }
+        let this = Arc::clone(self);
+        thread::spawn(move || this.run_launch(None));
+    }
+    /// `None` while another launch runs; `Some(false)` when Hermes is
     /// already up and nothing has to start; `Some(true)` when the caller starts
     /// it, the phase already moved off any previous error: `rpc.install` answers
     /// before the thread runs, and the screen's next poll must not read the old
@@ -138,13 +175,13 @@ impl Supervisor {
         if *busy {
             return None;
         }
-        // Reconfiguration must not stop a ready dashboard; no automatic restart
+        // Reconfiguration must not stop a ready Hermes; no automatic restart
         // of an already running process merely to refresh a gateway credential.
         if !reconfigure && self.status().phase == "ready" {
             return Some(false);
         }
         *busy = true;
-        self.set("starting", "Starting Hermes dashboard");
+        self.set("starting", "Starting Hermes");
         Some(true)
     }
     pub fn launch(self: &Arc<Self>, model: Option<String>) -> bool {
@@ -154,15 +191,16 @@ impl Supervisor {
             Some(true) => {}
         }
         let this = Arc::clone(self);
-        thread::spawn(move || {
-            if let Err(error) = this.start(model) {
-                this.stop();
-                // Do not include subprocess output, environment or credentials.
-                this.set("error", &error);
-            }
-            *this.busy.lock().unwrap() = false;
-        });
+        thread::spawn(move || this.run_launch(model));
         true
+    }
+    fn run_launch(&self, model: Option<String>) {
+        if let Err(error) = self.start(model) {
+            self.stop();
+            // Do not include subprocess output, environment or credentials.
+            self.set("error", &error);
+        }
+        *self.busy.lock().unwrap() = false;
     }
     fn start(&self, model: Option<String>) -> Result<(), String> {
         let base = plugin_directory()?;
@@ -204,7 +242,7 @@ impl Supervisor {
                 "installing",
                 "Installing pinned Hermes Agent (see install.log)",
             ),
-            None => self.set("starting", "Starting Hermes dashboard"),
+            None => self.set("starting", "Starting Hermes"),
         }
         let report = |step: Step, measured: Option<f64>| {
             let Some(mode) = mode else { return };
@@ -222,7 +260,11 @@ impl Supervisor {
             |command| self.run_install_step(command, &base),
             &report,
         )?;
-        if let Some(gateway) = self.context.lock().unwrap().gateway.clone() {
+        let (gateway, mcp) = {
+            let context = self.context.lock().unwrap();
+            (context.gateway.clone(), context.mcp.clone())
+        };
+        if let Some(gateway) = gateway {
             report(Step::Connect, None);
             installer::register_pom(
                 &base,
@@ -230,10 +272,11 @@ impl Supervisor {
                 &python,
                 &gateway.openai_base_url,
                 &gateway.api_key,
+                mcp.as_ref(),
                 |command| self.run_install_step(command, &base),
             )?;
         }
-        self.set("starting", "Starting Hermes dashboard");
+        self.set("starting", "Starting Hermes");
         let log =
             fs::File::create(base.join("bridge.log")).map_err(|_| "Cannot open bridge log")?;
         let mut cmd = Command::new(python);
@@ -256,9 +299,7 @@ impl Supervisor {
                 Ok(())
             });
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "Cannot start Hermes dashboard bridge")?;
+        let mut child = cmd.spawn().map_err(|_| "Cannot start the Hermes bridge")?;
         let stdin = child.stdin.take().ok_or("Bridge stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("Bridge stdout unavailable")?;
         *self.process.lock().unwrap() = Some(Running { child, stdin });
@@ -266,8 +307,8 @@ impl Supervisor {
         BufReader::new(stdout)
             .read_line(&mut line)
             .map_err(|_| "Bridge failed to start; see bridge.log")?;
-        let reply: Value = serde_json::from_str(&line)
-            .map_err(|_| "Dashboard failed to start; see dashboard.log")?;
+        let reply: Value =
+            serde_json::from_str(&line).map_err(|_| "Hermes failed to start; see gateway.log")?;
         let port = reply["port"]
             .as_u64()
             .and_then(|p| u16::try_from(p).ok())
@@ -277,11 +318,17 @@ impl Supervisor {
             .as_str()
             .filter(|s| s.len() >= 16)
             .ok_or("Missing bridge token")?;
+        let api = reply["api"]["port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .zip(reply["api"]["key"].as_str().map(str::to_owned));
         *self.status.lock().unwrap() = Status {
             phase: "ready".into(),
-            detail: "Hermes dashboard is running".into(),
+            detail: "Hermes is running".into(),
             port: Some(port),
             token: Some(token.into()),
+            api,
             step: None,
             mode: None,
         };
@@ -294,7 +341,7 @@ impl Supervisor {
             if let Ok(Some(_)) = running.child.try_wait() {
                 *process = None;
                 drop(process);
-                self.set("error", "Hermes dashboard stopped; see dashboard.log");
+                self.set("error", "Hermes stopped; see gateway.log");
                 break;
             }
         }
@@ -374,8 +421,8 @@ impl Supervisor {
             let _ = child.wait();
         }
         if let Some(mut running) = self.process.lock().unwrap().take() {
-            // Closing stdin makes the bridge end the dashboard and everything
-            // Hermes detached (gateway, TUIs); give its 2 s grace time to finish.
+            // Closing stdin makes the bridge end the gateway and everything
+            // Hermes detached (terminals, TUIs); give its 2 s grace time to finish.
             drop(running.stdin);
             for _ in 0..50 {
                 if matches!(running.child.try_wait(), Ok(Some(_))) {
@@ -417,17 +464,17 @@ fn configure_model(home: &Path, model: &str, context: &Context) -> Result<(), St
     {
         return Err("Choose a valid deployed POM model name".into());
     }
-    // Never overwrite a Hermes config managed in its dashboard. Initial
+    // Never overwrite a Hermes config managed in Hermes itself. Initial
     // connection is created once; Hermes itself owns further changes.
     if home.join("config.yaml").exists() {
-        return Err("Hermes is already configured; edit its model in the dashboard".into());
+        return Err("Hermes is already configured; edit its model in Hermes".into());
     }
     let url = gateway.openai_base_url.trim_end_matches('/');
     if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
         return Err("POM gateway must be loopback".into());
     }
     if home.join(".env").exists() {
-        return Err("Hermes credentials already exist; configure in its dashboard".into());
+        return Err("Hermes credentials already exist; configure them in Hermes".into());
     }
     if gateway.api_key.contains(['\n', '\r']) {
         return Err("Invalid POM API key".into());
@@ -524,11 +571,22 @@ mod tests {
             detail: "ok".into(),
             port: Some(42),
             token: Some("secret-secret-secret".into()),
+            api: Some((43, "api-key-private".into())),
             step: None,
             mode: None,
         };
         assert!(!status.public().to_string().contains("secret"));
         assert_eq!(status.upstream()["token"], "secret-secret-secret");
+        for view in [status.public(), status.upstream()] {
+            assert!(!view.to_string().contains("api-key-private"), "{view}");
+            assert!(!view.to_string().contains("43"), "{view}");
+        }
+        assert_eq!(status.api(), Some((43, "api-key-private".into())));
+        let stopped = Status {
+            phase: "error".into(),
+            ..status
+        };
+        assert_eq!(stopped.api(), None);
     }
 
     #[test]

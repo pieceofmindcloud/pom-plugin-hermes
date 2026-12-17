@@ -20,3 +20,7 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 [[test]]
 name = "contract"
 path = "tests/contract.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lzma-rs = "0.3.0"
+ruzstd = "0.9.1"
