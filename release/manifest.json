@@ -8,6 +8,7 @@
   "sandbox": {
     "network": "internet",
     "listen": "loopback",
-    "gpu": false
+    "gpu": false,
+    "mcp": true
   }
 }
