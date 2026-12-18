@@ -22,14 +22,48 @@ struct Running {
     stdin: ChildStdin,
 }
 
+/// The Hermes API server POM's tools drive (`runtime.py` `api_server`): one
+/// loopback listener for every profile, each named profile under `/p/<name>`
+/// with the key its own `.env` holds. Never public.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Api {
+    pub port: u16,
+    pub key: String,
+    /// Named profile -> its API key.
+    pub profiles: std::collections::BTreeMap<String, String>,
+}
+
+impl Api {
+    /// `(path prefix, key)` for a profile; `None` or `default` is the default one.
+    pub fn profile(&self, name: Option<&str>) -> Result<(String, String), String> {
+        match name {
+            None | Some("default") => Ok((String::new(), self.key.clone())),
+            Some(name) => self
+                .profiles
+                .get(name)
+                .map(|key| (format!("/p/{name}"), key.clone()))
+                .ok_or_else(|| {
+                    let known: Vec<&str> = std::iter::once("default")
+                        .chain(self.profiles.keys().map(String::as_str))
+                        .collect();
+                    format!(
+                        "Hermes has no profile {name:?}; its profiles: {}",
+                        known.join(", ")
+                    )
+                }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Status {
     pub phase: String,
     pub detail: String,
     port: Option<u16>,
     token: Option<String>,
-    /// The Hermes API server POM's tools drive: `(port, key)`, never public.
-    api: Option<(u16, String)>,
+    /// The bridge's secret for the supervisor's own `/_pom/` requests.
+    control: Option<String>,
+    api: Option<Api>,
     /// While installing: the current step, when it started and, for a
     /// download, the fraction done.
     step: Option<(Step, Instant, Option<f64>)>,
@@ -43,6 +77,7 @@ impl Status {
             detail: detail.into(),
             port: None,
             token: None,
+            control: None,
             api: None,
             step: None,
             mode: None,
@@ -61,9 +96,15 @@ impl Status {
         }
         public
     }
-    /// The Hermes API server's `(port, key)` while Hermes is ready.
-    pub fn api(&self) -> Option<(u16, String)> {
+    /// The Hermes API server while Hermes is ready.
+    pub fn api(&self) -> Option<Api> {
         self.api.clone().filter(|_| self.phase == "ready")
+    }
+    /// `(port, control secret)` of the bridge's `/_pom/` routes while Hermes is ready.
+    pub fn control(&self) -> Option<(u16, String)> {
+        self.port
+            .zip(self.control.clone())
+            .filter(|_| self.phase == "ready")
     }
     pub fn upstream(&self) -> Value {
         if self.phase == "ready" {
@@ -122,6 +163,19 @@ impl Supervisor {
     /// The node's loopback plugin-host API, for the tools' events.
     pub fn host_api(&self) -> Option<crate::context::HostApi> {
         self.context.lock().unwrap().host_api.clone()
+    }
+    /// POM's /mcp for Hermes's agents, when the node granted a key.
+    pub fn mcp(&self) -> Option<crate::context::Mcp> {
+        self.context.lock().unwrap().mcp.clone()
+    }
+    /// A profile created (`Some(key)`) or deleted (`None`) while Hermes runs.
+    pub fn set_profile_key(&self, name: &str, key: Option<String>) {
+        if let Some(api) = self.status.lock().unwrap().api.as_mut() {
+            match key {
+                Some(key) => api.profiles.insert(name.to_owned(), key),
+                None => api.profiles.remove(name),
+            };
+        }
     }
     /// Whether a Hermes installation exists, so a tool call may start it.
     pub fn installed(&self) -> bool {
@@ -318,16 +372,36 @@ impl Supervisor {
             .as_str()
             .filter(|s| s.len() >= 16)
             .ok_or("Missing bridge token")?;
+        let control = reply["control"]
+            .as_str()
+            .filter(|s| s.len() >= 32)
+            .map(str::to_owned);
         let api = reply["api"]["port"]
             .as_u64()
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| *p > 0)
-            .zip(reply["api"]["key"].as_str().map(str::to_owned));
+            .zip(reply["api"]["key"].as_str().map(str::to_owned))
+            .map(|(port, key)| Api {
+                port,
+                key,
+                profiles: reply["api"]["profiles"]
+                    .as_object()
+                    .map(|profiles| {
+                        profiles
+                            .iter()
+                            .filter_map(|(name, key)| {
+                                Some((name.clone(), key.as_str()?.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
         *self.status.lock().unwrap() = Status {
             phase: "ready".into(),
             detail: "Hermes is running".into(),
             port: Some(port),
             token: Some(token.into()),
+            control,
             api,
             step: None,
             mode: None,
@@ -571,22 +645,43 @@ mod tests {
             detail: "ok".into(),
             port: Some(42),
             token: Some("secret-secret-secret".into()),
-            api: Some((43, "api-key-private".into())),
+            control: Some("control-private".into()),
+            api: Some(Api {
+                port: 43,
+                key: "api-key-private".into(),
+                profiles: [("llama-cpp".to_owned(), "profile-key-private".to_owned())].into(),
+            }),
             step: None,
             mode: None,
         };
         assert!(!status.public().to_string().contains("secret"));
         assert_eq!(status.upstream()["token"], "secret-secret-secret");
+        assert_eq!(status.control(), Some((42, "control-private".into())));
         for view in [status.public(), status.upstream()] {
+            assert!(!view.to_string().contains("control-private"), "{view}");
             assert!(!view.to_string().contains("api-key-private"), "{view}");
+            assert!(!view.to_string().contains("profile-key-private"), "{view}");
             assert!(!view.to_string().contains("43"), "{view}");
         }
-        assert_eq!(status.api(), Some((43, "api-key-private".into())));
+        let api = status.api().unwrap();
+        assert_eq!(api.port, 43);
+        assert_eq!(
+            api.profile(None).unwrap(),
+            (String::new(), "api-key-private".into())
+        );
+        assert_eq!(
+            api.profile(Some("llama-cpp")).unwrap(),
+            ("/p/llama-cpp".into(), "profile-key-private".into())
+        );
+        assert!(api
+            .profile(Some("other"))
+            .unwrap_err()
+            .contains("default, llama-cpp"));
         let stopped = Status {
             phase: "error".into(),
             ..status
         };
-        assert_eq!(stopped.api(), None);
+        assert!(stopped.api().is_none());
     }
 
     #[test]

@@ -11,12 +11,14 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 PREFIX = "/api/ui/plugins/hermes/proxy"
@@ -93,6 +95,60 @@ def api_server(home):
     return environment, int(port), key
 
 
+PROFILE_KEY_MARK = "# POM: API key of the Hermes plugin's tools, replaced at each launch"
+
+
+def profile_api_keys(home, key, only=None):
+    """`{profile: key}` the API server checks under `/p/<profile>/`: Hermes scopes API_SERVER_KEY to
+    each profile's `.env` (fail closed), so every named profile gets this launch's key there, on
+    a line marked as POM's. A key the profile's owner set (unmarked) is kept and used. `only`
+    names the one profile to key (one just created); Hermes reads the key at each request."""
+    keys = {}
+    root = Path(home) / "profiles"
+    try:
+        entries = [root / only] if only else sorted(root.iterdir())
+    except OSError:
+        return keys
+    for profile in entries:
+        if not (re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile.name) and profile.is_dir()
+                and not profile.is_symlink() and (profile / "config.yaml").is_file()):
+            continue
+        path = profile / ".env"
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        except (OSError, ValueError):
+            continue
+        if path.is_symlink():
+            continue
+        kept, owned = [], None
+        for index, line in enumerate(lines):
+            if line == PROFILE_KEY_MARK:
+                continue
+            if re.match(r"^\s*(export\s+)?API_SERVER_KEY\s*=", line):
+                if index > 0 and lines[index - 1] == PROFILE_KEY_MARK:
+                    continue
+                owned = dotenv_values(path, ("API_SERVER_KEY",)).get("API_SERVER_KEY")
+            kept.append(line)
+        if owned:
+            keys[profile.name] = owned
+            continue
+        text = "\n".join(kept + [PROFILE_KEY_MARK, f"API_SERVER_KEY={key}"]) + "\n"
+        fd, name = tempfile.mkstemp(prefix=".pom-env-", dir=profile)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                output.write(text)
+            if os.name != "nt":
+                os.chmod(name, 0o600)
+            os.replace(name, path)
+            keys[profile.name] = key
+        except OSError:
+            pass
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+    return keys
+
+
 def write_browser_token(home):
     """A fresh Webapp browser credential for this launch, user-only, where the gateway reads it
     (gateway/webapp_listener.browser_session_token)."""
@@ -109,13 +165,157 @@ def write_browser_token(home):
     return token
 
 
+PROFILE_NAME = r"[a-z0-9][a-z0-9_-]{0,63}"
+# What `list_agents` tells of a profile; Hermes's record also has paths and gateway state.
+AGENT_FIELDS = ("name", "is_default", "description", "model", "provider", "skill_count")
+
+
+def hermes_json(server, method, path, body=None):
+    """`(status, answer)` of one request to the Webapp's own REST API, as the Webapp makes it."""
+    connection = http.client.HTTPConnection("127.0.0.1", server.target, timeout=170)
+    headers = {"Host": f"127.0.0.1:{server.target}", "X-Hermes-Session-Token": server.hermes_token,
+               "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    try:
+        connection.request(method, path, data, headers)
+        response = connection.getresponse()
+        text = response.read(MAX_REWRITE)
+    finally:
+        connection.close()
+    try:
+        answer = json.loads(text or b"null")
+    except ValueError:
+        answer = None
+    return response.status, answer
+
+
+def hermes_error(status, answer):
+    """Hermes's reason for a refusal (FastAPI's `detail`), never more than a line or two."""
+    detail = answer.get("detail") if isinstance(answer, dict) else None
+    if isinstance(detail, list):
+        detail = "; ".join(str(item.get("msg", item)) if isinstance(item, dict) else str(item) for item in detail)
+    return str(detail or f"Hermes answered HTTP {status}")[:500]
+
+
+def connect_profile_mcp(server, profile, mcp):
+    """POM's /mcp in a just-created profile, as `pom_provider.py --profile-mcp` writes it for the
+    others at each launch; the gateway's housekeeping connects it without a restart."""
+    script = server.base / "pom_provider.py"
+    if not (isinstance(mcp, dict) and isinstance(mcp.get("url"), str) and isinstance(mcp.get("key"), str)
+            and script.is_file()):
+        return False
+    env = {**server.child_env, "HERMES_HOME": str(profile), "POM_MCP_SECRET": mcp["key"]}
+    try:
+        return subprocess.run([sys.executable, str(script), "--profile-mcp", mcp["url"]], env=env,
+                              cwd=server.base / "source", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=120).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def create_agent(server, body):
+    """`POST /_pom/agents`: a Hermes profile made as the Webapp makes one (keys and logins shared
+    with the main profile), then given this launch's API key and POM's /mcp."""
+    name = body.get("name")
+    if not (isinstance(name, str) and re.fullmatch(PROFILE_NAME, name)) or name == "default":
+        return 400, {"error": "invalid agent name"}
+    request = {key: body[key] for key in ("name", "description", "soul", "clone_from", "provider", "model")
+               if isinstance(body.get(key), str) and body[key]}
+    status, answer = hermes_json(server, "POST", "/api/profiles", request)
+    if status >= 400 or not isinstance(answer, dict):
+        return (status if status >= 400 else 502), {"error": hermes_error(status, answer)}
+    profile = Path(server.home) / "profiles" / name
+    warnings = [str(item) for item in answer.get("warnings") or []]
+    if answer.get("model_error"):
+        warnings.append(f"model not set: {answer['model_error']}")
+    reply = {"agent": name, "model_set": bool(answer.get("model_set"))}
+    key = profile_api_keys(server.home, server.api_key, only=name).get(name)
+    if key:
+        reply["key"] = key
+    else:
+        warnings.append("the POM tools cannot reach this agent until Hermes Agent restarts")
+    if body.get("mcp") is not None and not connect_profile_mcp(server, profile, body["mcp"]):
+        warnings.append("POM's tools are not connected to this agent; they will be at the next start")
+    if warnings:
+        reply["warnings"] = warnings
+    return 200, reply
+
+
+def delete_agent(server, name):
+    """`DELETE /_pom/agents/<name>`: the profile, its chats, memory and skills, as the Webapp
+    deletes one (its gateway stopped first)."""
+    if name == "default":
+        return 400, {"error": "the default agent cannot be deleted"}
+    status, answer = hermes_json(server, "DELETE", f"/api/profiles/{name}")
+    if status >= 400 or not isinstance(answer, dict):
+        return (status if status >= 400 else 502), {"error": hermes_error(status, answer)}
+    reply = {"agent": name}
+    if answer.get("settlement_pending"):
+        reply["warnings"] = [f"deleted; Hermes still has to settle its identity: {answer.get('retry_command')}"]
+    return 200, reply
+
+
+def list_agents(server):
+    """`GET /_pom/agents`: every profile, cut to `AGENT_FIELDS`."""
+    status, answer = hermes_json(server, "GET", "/api/profiles")
+    if status >= 400 or not isinstance(answer, dict):
+        return (status if status >= 400 else 502), {"error": hermes_error(status, answer)}
+    agents = [{key: profile[key] for key in AGENT_FIELDS if profile.get(key) not in (None, "")}
+              for profile in answer.get("profiles") or [] if isinstance(profile, dict)]
+    return 200, {"agents": agents}
+
+
 class Bridge(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *_args):
         pass
 
+    def control(self):
+        """`/_pom/`: the supervisor's own requests (the MCP tools that change Hermes's agents),
+        behind a secret only the supervisor holds; POM's browser proxy never reaches them."""
+        control = getattr(self.server, "control", "")
+        if not (control and secrets.compare_digest(self.headers.get("x-pom-bridge-control", ""), control)):
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 64 * 1024:
+                raise ValueError
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            self.send_error(400)
+            return
+        one = re.fullmatch(r"/_pom/agents/(%s)" % PROFILE_NAME, self.path)
+        try:
+            if self.command == "GET" and self.path == "/_pom/agents":
+                status, reply = list_agents(self.server)
+            elif self.command == "POST" and self.path == "/_pom/agents":
+                status, reply = create_agent(self.server, body)
+            elif self.command == "DELETE" and one:
+                status, reply = delete_agent(self.server, one.group(1))
+            else:
+                status, reply = 404, {"error": "not found"}
+        except (OSError, ConnectionError) as error:
+            status, reply = 502, {"error": f"Hermes did not answer: {type(error).__name__}"}
+        data = json.dumps(reply).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        self.close_connection = True
+
     def handle_request(self):
+        if self.path.startswith("/_pom/"):
+            self.control()
+            return
         token = self.headers.get("x-pom-plugin-token", "")
         if not secrets.compare_digest(token, self.server.secret):
             self.send_error(401)
@@ -438,6 +638,7 @@ def serve(base, home, workspace):
     # The API server POM's MCP tools use (`src/tools.rs`); its port and key go only to the supervisor.
     api_environment, api_port, api_key = api_server(home)
     env.update(api_environment)
+    api_profiles = profile_api_keys(home, api_key)
     log = (base / "gateway.log").open("ab", buffering=0)
     child = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run", "--replace",
                               "--listen", f"127.0.0.1:{port}"],
@@ -451,8 +652,13 @@ def serve(base, home, workspace):
         server.secret = secrets.token_hex(32)
         server.hermes_token = hermes_token
         server.target = port
+        # The supervisor's own `/_pom/` requests (`src/tools.rs` agents) need what the gateway got.
+        server.control = secrets.token_hex(32)
+        server.base, server.home, server.api_key, server.child_env = base, home, api_key, env
         print(json.dumps({"status": "ready", "port": server.server_port, "token": server.secret,
-                          "api": {"port": api_port, "key": api_key}}), flush=True)
+                          "control": server.control,
+                          "api": {"port": api_port, "key": api_key, "profiles": api_profiles}}),
+              flush=True)
         import threading
         threading.Thread(target=server.serve_forever, daemon=True).start()
         if os.name != "nt":

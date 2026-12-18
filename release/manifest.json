@@ -13,11 +13,11 @@
     "mcp": true
   },
   "tools": {
-    "summary": "Hermes Agent on this machine: give it work in a new or existing chat, follow and steer its runs, answer its approvals, read its chats.",
+    "summary": "Hermes Agent on this machine, every agent (profile) of it: give it work in a new or existing chat, follow and steer its runs, answer its approvals, read its chats, create and delete agents.",
     "list": [
       {
         "name": "list_chats",
-        "description": "List Hermes Agent's chats (sessions), most recent first: id, title, source, model and when they were active. search filters by title.",
+        "description": "List Hermes Agent's chats (sessions) in every profile, most recent first: id, profile, title, preview, source, model, when it started and was last active, whether it ended. search filters by title; profile lists only that profile's chats.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -30,6 +30,10 @@
               "minimum": 1,
               "maximum": 50,
               "description": "How many chats (default 20)"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           }
         }
@@ -51,6 +55,10 @@
             "model": {
               "type": "string",
               "description": "A POM model id from pom.list_models for this run; Hermes's configured model when omitted"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -67,6 +75,10 @@
             "run_id": {
               "type": "string",
               "description": "The run id from send_message"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -89,6 +101,10 @@
               "minimum": 1,
               "maximum": 100,
               "description": "How many messages (default 20)"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -108,6 +124,10 @@
             },
             "text": {
               "type": "string"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -125,6 +145,10 @@
             "run_id": {
               "type": "string",
               "description": "The run id from send_message"
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -151,6 +175,10 @@
                 "always",
                 "deny"
               ]
+            },
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
             }
           },
           "required": [
@@ -164,7 +192,70 @@
         "description": "List the providers and models Hermes Agent is configured with, including POM's models under the pom provider, and its current default.",
         "input_schema": {
           "type": "object",
+          "properties": {
+            "profile": {
+              "type": "string",
+              "description": "The Hermes profile (an agent with its own configuration, memory and chats). Omit for the default profile. list_chats names the profile of each chat: pass it on to every call about that chat or its runs."
+            }
+          }
+        }
+      },
+      {
+        "name": "list_agents",
+        "description": "List Hermes Agent's agents (profiles), each with its own configuration, memory, skills and chats: name, whether it is the default one, description, model and provider. Pass a name as profile to the other tools.",
+        "input_schema": {
+          "type": "object",
           "properties": {}
+        }
+      },
+      {
+        "name": "create_agent",
+        "description": "Create a Hermes agent (a profile) with its own memory, skills and chats; it shares the main agent's keys and logins and gets POM's tools. The person confirms first. Hermes takes about ten seconds: the answer is the outcome, or says it is being created and the outcome arrives as an agent.created (agent.create_failed) event. Then pass name as profile to send_message to give it work.",
+        "destructive": true,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "The agent's name, the profile name other tools take as profile: lowercase letters, digits, - and _ (at most 64)."
+            },
+            "description": {
+              "type": "string",
+              "description": "What the agent is for, shown in Hermes"
+            },
+            "instructions": {
+              "type": "string",
+              "description": "Who the agent is and how it works (its SOUL.md)"
+            },
+            "model": {
+              "type": "string",
+              "description": "A POM model id from pom.list_models for this agent; the main agent's model when omitted"
+            },
+            "clone_from": {
+              "type": "string",
+              "description": "An existing agent whose configuration, skills and instructions the new one copies"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      {
+        "name": "delete_agent",
+        "description": "Delete a Hermes agent (a profile) for good: its chats, memory, skills and configuration are removed and cannot be recovered. The default agent cannot be deleted. The person confirms first. The answer is the outcome, or says it is being deleted and the outcome arrives as an agent.deleted (agent.delete_failed) event.",
+        "destructive": true,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "The agent to delete, as list_agents names it"
+            }
+          },
+          "required": [
+            "name"
+          ]
         }
       }
     ]

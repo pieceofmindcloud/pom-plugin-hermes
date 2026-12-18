@@ -10,8 +10,8 @@
   "screenshots": [
     "docs/screenshots/chat.png",
     "docs/screenshots/skills.png",
-    "docs/screenshots/sessions.png",
-    "docs/screenshots/models.png"
+    "docs/screenshots/agents.png",
+    "docs/screenshots/settings.png"
   ],
   "documentation": {
     "guides": [

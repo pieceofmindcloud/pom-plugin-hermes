@@ -71,6 +71,31 @@ class CredentialTests(unittest.TestCase):
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(os.listdir(path.parent), ["session-token"])
 
+    def test_each_profile_gets_the_launch_key_unless_its_owner_set_one(self):
+        with tempfile.TemporaryDirectory() as home:
+            profiles = Path(home) / "profiles"
+            for name in ("llama-cpp", "mine", ".staging-x", "noconfig"):
+                (profiles / name).mkdir(parents=True)
+            for name in ("llama-cpp", "mine", ".staging-x"):
+                (profiles / name / "config.yaml").write_text("{}\n")
+            (profiles / "llama-cpp" / ".env").write_text("OTHER=keep\n")
+            (profiles / "mine" / ".env").write_text("API_SERVER_KEY=owner-key\n")
+            keys = runtime.profile_api_keys(home, "launch-1")
+            self.assertEqual(keys, {"llama-cpp": "launch-1", "mine": "owner-key"})
+            env = (profiles / "llama-cpp" / ".env").read_text()
+            self.assertIn("OTHER=keep\n", env)
+            self.assertIn(runtime.PROFILE_KEY_MARK + "\nAPI_SERVER_KEY=launch-1\n", env)
+            if os.name != "nt":
+                self.assertEqual((profiles / "llama-cpp" / ".env").stat().st_mode & 0o777, 0o600)
+            # The next launch replaces POM's key, once, and leaves the owner's alone.
+            keys = runtime.profile_api_keys(home, "launch-2")
+            self.assertEqual(keys, {"llama-cpp": "launch-2", "mine": "owner-key"})
+            env = (profiles / "llama-cpp" / ".env").read_text()
+            self.assertNotIn("launch-1", env)
+            self.assertEqual(env.count("API_SERVER_KEY="), 1)
+            self.assertEqual((profiles / "mine" / ".env").read_text(), "API_SERVER_KEY=owner-key\n")
+            self.assertFalse((profiles / "noconfig" / ".env").exists())
+
     def test_the_api_server_is_private_to_this_launch_unless_hermes_configures_it(self):
         with tempfile.TemporaryDirectory() as home:
             env, port, key = runtime.api_server(home)
@@ -263,6 +288,103 @@ child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
 runtime.watch_hermes(child, interval=0.1)
 sys.stdin.buffer.read(1)
 """
+
+class FakeProfiles(http.server.BaseHTTPRequestHandler):
+    """The Webapp's `/api/profiles`, creating the profile's home as Hermes does."""
+    seen = []
+
+    def answer(self, status, payload):
+        data = runtime.json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        body = json_loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        FakeProfiles.seen.append(("POST", self.path, self.headers.get("X-Hermes-Session-Token"), body))
+        if body["name"] == "taken":
+            return self.answer(409, {"detail": "Profile 'taken' already exists"})
+        home = Path(self.server.home) / "profiles" / body["name"]
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("{}\n")
+        (home / ".env").write_text("POM_API_KEY=mirrored\n")
+        self.answer(200, {"ok": True, "name": body["name"], "path": str(home), "model_set": True,
+                          "model_error": "", "warnings": []})
+
+    def do_DELETE(self):
+        FakeProfiles.seen.append(("DELETE", self.path, self.headers.get("X-Hermes-Session-Token"), None))
+        self.answer(200, {"ok": True, "path": "/somewhere"})
+
+    def do_GET(self):
+        self.answer(200, {"profiles": [
+            {"name": "default", "is_default": True, "path": "/h", "model": "m", "provider": "pom",
+             "description": "", "skill_count": 3, "gateway_running": True},
+            {"name": "mail", "is_default": False, "path": "/h/profiles/mail", "description": "Mail"}]})
+
+    def log_message(self, *_args): pass
+
+
+class AgentTests(unittest.TestCase):
+    def test_only_the_supervisor_changes_agents_and_a_new_one_gets_the_launch_key(self):
+        with tempfile.TemporaryDirectory() as home:
+            upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProfiles)
+            upstream.home = home
+            bridge = http.server.ThreadingHTTPServer(("127.0.0.1", 0), runtime.Bridge)
+            bridge.secret, bridge.control = "p" * 32, "c" * 64
+            bridge.hermes_token, bridge.target = "hermes-only", upstream.server_port
+            bridge.base, bridge.home, bridge.api_key, bridge.child_env = Path(home), home, "launch-key", {}
+            for server in (upstream, bridge):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+
+            def ask(method, path, body=None, **headers):
+                client = http.client.HTTPConnection("127.0.0.1", bridge.server_port)
+                data = runtime.json.dumps(body).encode() if body is not None else None
+                client.request(method, path, data, headers)
+                reply = client.getresponse()
+                data = reply.read()
+                answer = (reply.status, json_loads(data) if "json" in (reply.getheader("Content-Type") or "") else None)
+                client.close()
+                return answer
+
+            try:
+                FakeProfiles.seen.clear()
+                # POM's proxy (the browser) holds the plugin token, never the control secret.
+                for headers in ({}, {"x-pom-plugin-token": bridge.secret}, {"x-pom-bridge-control": "bad"}):
+                    status, _ = ask("POST", "/_pom/agents", {"name": "mail"}, **headers)
+                    self.assertEqual(status, 404)
+                self.assertEqual(FakeProfiles.seen, [])
+                control = {"x-pom-bridge-control": bridge.control}
+                status, reply = ask("POST", "/_pom/agents", {"name": "mail", "soul": "Be brief.", "provider": "pom",
+                                                             "model": "glm", "mcp": {"url": "u", "key": "k"},
+                                                             "extra": "dropped"}, **control)
+                self.assertEqual(status, 200)
+                self.assertEqual(reply["agent"], "mail")
+                self.assertEqual(reply["key"], "launch-key")
+                # No pom_provider.py next to it here: the agent is made, POM's tools wait for the next start.
+                self.assertIn("POM's tools", " ".join(reply["warnings"]))
+                self.assertEqual(FakeProfiles.seen[-1], ("POST", "/api/profiles", "hermes-only",
+                                 {"name": "mail", "soul": "Be brief.", "provider": "pom", "model": "glm"}))
+                env = (Path(home) / "profiles" / "mail" / ".env").read_text()
+                self.assertEqual(env, "POM_API_KEY=mirrored\n" + runtime.PROFILE_KEY_MARK
+                                 + "\nAPI_SERVER_KEY=launch-key\n")
+                status, reply = ask("POST", "/_pom/agents", {"name": "taken"}, **control)
+                self.assertEqual((status, reply), (409, {"error": "Profile 'taken' already exists"}))
+                for bad in ("default", "../x", "Mail"):
+                    self.assertEqual(ask("POST", "/_pom/agents", {"name": bad}, **control)[0], 400)
+                self.assertEqual(ask("DELETE", "/_pom/agents/default", **control)[0], 400)
+                self.assertEqual(ask("DELETE", "/_pom/agents/..%2Fx", **control)[0], 404)
+                status, reply = ask("DELETE", "/_pom/agents/mail", **control)
+                self.assertEqual((status, reply), (200, {"agent": "mail"}))
+                self.assertEqual(FakeProfiles.seen[-1][:3], ("DELETE", "/api/profiles/mail", "hermes-only"))
+                status, reply = ask("GET", "/_pom/agents", **control)
+                self.assertEqual(reply, {"agents": [
+                    {"name": "default", "is_default": True, "model": "m", "provider": "pom", "skill_count": 3},
+                    {"name": "mail", "is_default": False, "description": "Mail"}]})
+            finally:
+                for server in (bridge, upstream): server.shutdown(); server.server_close()
+
 
 class WatchTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "SIGTERM to self is POSIX")

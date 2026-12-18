@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -82,6 +83,56 @@ def mcp_server(config, mcp_url):
     return True
 
 
+def check_mcp(mcp_url, mcp_key):
+    if mcp_url is not None and not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+/mcp", mcp_url):
+        raise ValueError("POM MCP must be a loopback /mcp endpoint")
+    if mcp_key is not None and not re.fullmatch(r"[A-Za-z0-9._~-]+", mcp_key):
+        raise ValueError("Invalid POM MCP key")
+
+
+def connect_mcp(mcp_url, mcp_key):
+    """Only `mcp_servers.pom` and its key, in the Hermes home of this process:
+    a named profile, whose configuration and secrets are its own."""
+    check_mcp(mcp_url, mcp_key)
+    config = load_config()
+    updated = mcp_server(config, mcp_url)
+    if updated is None:
+        return
+    set_secrets(Path(os.environ["HERMES_HOME"]), {"POM_MCP_KEY": mcp_key})
+    if updated:
+        save_config(config)
+
+
+def named_profiles():
+    """The live named profiles' homes, as Hermes lists them (removed ones are
+    left out); none when the list cannot be read."""
+    try:
+        from hermes_cli.profiles import list_profiles
+        return [info.path for info in list_profiles(lazy_skill_count=True) if not info.is_default]
+    except Exception:
+        return []
+
+
+def connect_profiles(mcp_url, mcp_key):
+    """POM's /mcp in every named profile too. Hermes resolves a profile's
+    configuration and secrets from its home, so each one is registered by this
+    script under `HERMES_HOME=<profile>`. A profile that fails is reported
+    (never its key) and does not stop the others."""
+    env = {name: value for name, value in os.environ.items() if name != "POM_GATEWAY_KEY"}
+    for home in named_profiles():
+        try:
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "--profile-mcp", mcp_url],
+                env={**env, "HERMES_HOME": str(home), "POM_MCP_SECRET": mcp_key},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=120,
+            )
+            failed = result.returncode != 0
+        except (OSError, subprocess.SubprocessError):
+            failed = True
+        if failed:
+            print(f"POM MCP not registered in Hermes profile {home.name}", file=sys.stderr)
+
+
 def connect(url, key, mcp_url=None, mcp_key=None):
     if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+/v1", url):
         raise ValueError("POM gateway must be a loopback /v1 endpoint")
@@ -98,10 +149,7 @@ def connect(url, key, mcp_url=None, mcp_key=None):
                                  existing.get("key_env") != "POM_API_KEY"):
         # Never hijack a provider created by a Hermes user.
         raise ValueError("Hermes provider 'pom' already belongs to a different endpoint")
-    if mcp_url is not None and not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+/mcp", mcp_url):
-        raise ValueError("POM MCP must be a loopback /mcp endpoint")
-    if mcp_key is not None and not re.fullmatch(r"[A-Za-z0-9._~-]+", mcp_key):
-        raise ValueError("Invalid POM MCP key")
+    check_mcp(mcp_url, mcp_key)
     ids = model_ids(url, key)
     provider = dict(existing or {})
     provider.update({"name": "POM", "base_url": url, "key_env": "POM_API_KEY"})
@@ -120,8 +168,13 @@ def connect(url, key, mcp_url=None, mcp_key=None):
     set_secrets(home, secrets)
     if changed:
         save_config(config)
+    if mcp_url and mcp_key:
+        connect_profiles(mcp_url, mcp_key)
 
 
 if __name__ == "__main__":
-    connect(sys.argv[1], os.environ["POM_GATEWAY_KEY"],
-            sys.argv[2] if len(sys.argv) > 2 else None, os.environ.get("POM_MCP_SECRET"))
+    if sys.argv[1] == "--profile-mcp":
+        connect_mcp(sys.argv[2], os.environ["POM_MCP_SECRET"])
+    else:
+        connect(sys.argv[1], os.environ["POM_GATEWAY_KEY"],
+                sys.argv[2] if len(sys.argv) > 2 else None, os.environ.get("POM_MCP_SECRET"))
