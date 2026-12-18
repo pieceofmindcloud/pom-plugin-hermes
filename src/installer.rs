@@ -51,6 +51,8 @@ pub enum Step {
     Python,
     Packages,
     Dashboard,
+    /// The Bot Desktop, installed on Linux only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Desktop,
     Connect,
 }
